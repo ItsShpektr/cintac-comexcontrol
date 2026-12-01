@@ -5,6 +5,7 @@ import sys
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from database import Base, get_db
 from main import _login_attempts, app
 import models
+from schemas import CotizacionRequest
 from security import hash_password
 from tariff_service import SHEET_NAME
 
@@ -361,6 +363,39 @@ def test_cotizar_peso_invalido():
     assert res.status_code == 422
 
 
+def test_cotizacion_schema_valida_topes_por_contenedor_y_campos_opcionales():
+    base = {
+        "puerto_origen": "Qingdao",
+        "puerto_destino": "San Antonio",
+        "tipo_operacion": "Exportación",
+        "tipo_contenedor": "20'",
+        "peso_toneladas": 552000,
+        "tipo_cambio_clp_usd": 950,
+        "valor_carga_usd": 100000000,
+        "flete_local_usd": 100000000,
+        "gastos_puerto_usd": 100000000,
+    }
+
+    cotizacion_20 = CotizacionRequest.model_validate(base)
+    assert cotizacion_20.tipo_operacion == "Exportación"
+    assert cotizacion_20.flete_local_usd == 100000000
+    assert cotizacion_20.gastos_puerto_usd == 100000000
+
+    cotizacion_40 = CotizacionRequest.model_validate(
+        {**base, "tipo_contenedor": "40'", "peso_toneladas": 300000}
+    )
+    assert cotizacion_40.peso_toneladas == 300000
+
+    with pytest.raises(ValidationError):
+        CotizacionRequest.model_validate(
+            {**base, "tipo_contenedor": "20'", "peso_toneladas": 552000.01}
+        )
+    with pytest.raises(ValidationError):
+        CotizacionRequest.model_validate(
+            {**base, "tipo_contenedor": "40'", "peso_toneladas": 300000.01}
+        )
+
+
 # IT-12
 def test_solo_el_analista_puede_cotizar():
     payload = {
@@ -457,4 +492,134 @@ def test_eliminar_usuario_sin_permisos_o_autoeliminacion():
 
     self_delete = client.delete(f"/api/admin/users/{admin_user['id']}", headers=adm_headers)
     assert self_delete.status_code in (400, 403, 422)
+
+
+# Nuevos requerimientos cliente (Eval 4)
+def test_cotizar_tope_maximo_buque_20_y_40():
+    headers = auth_headers(login_token("analista1@cintac.cl", "AnalistaPass123!"))
+
+    ok_20 = client.post(
+        "/api/cotizar",
+        headers=headers,
+        json={
+            "tipo_operacion": "Importación",
+            "puerto_origen": "Qingdao",
+            "puerto_destino": "San Antonio",
+            "tipo_contenedor": "20'",
+            "peso_toneladas": 552000,
+        },
+    )
+    assert ok_20.status_code == 200
+    assert ok_20.json()["cantidad_contenedores"] == 24000
+
+    fail_20 = client.post(
+        "/api/cotizar",
+        headers=headers,
+        json={
+            "tipo_operacion": "Importación",
+            "puerto_origen": "Qingdao",
+            "puerto_destino": "San Antonio",
+            "tipo_contenedor": "20'",
+            "peso_toneladas": 552001,
+        },
+    )
+    assert fail_20.status_code == 422
+
+    ok_40 = client.post(
+        "/api/cotizar",
+        headers=headers,
+        json={
+            "tipo_operacion": "Exportación",
+            "puerto_origen": "San Antonio",
+            "puerto_destino": "Callao (Peru)",
+            "tipo_contenedor": "40'",
+            "peso_toneladas": 300000,
+        },
+    )
+    assert ok_40.status_code == 200
+    assert ok_40.json()["cantidad_contenedores"] == 12000
+
+    fail_40 = client.post(
+        "/api/cotizar",
+        headers=headers,
+        json={
+            "tipo_operacion": "Exportación",
+            "puerto_origen": "San Antonio",
+            "puerto_destino": "Callao (Peru)",
+            "tipo_contenedor": "40'",
+            "peso_toneladas": 300001,
+        },
+    )
+    assert fail_40.status_code == 422
+
+
+def test_cotizar_con_flete_local_y_gastos_puerto_opcionales():
+    headers = auth_headers(login_token("analista1@cintac.cl", "AnalistaPass123!"))
+    res = client.post(
+        "/api/cotizar",
+        headers=headers,
+        json={
+            "tipo_operacion": "Importación",
+            "puerto_origen": "Qingdao",
+            "puerto_destino": "San Antonio",
+            "tipo_contenedor": "40'",
+            "peso_toneladas": 25,
+            "flete_local_usd": 450,
+            "gastos_puerto_usd": 320,
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["tipo_operacion"] == "Importación"
+    assert body["referencia"].startswith("COT-")
+    alt = body["alternativas"][0]
+    assert alt["subtotal_logistico_min_usd"] == 6270.0
+    assert alt["total_min_usd"] == 6270.0
+
+
+def test_historial_filtra_por_referencia_operacion_y_fecha():
+    headers = auth_headers(login_token("analista1@cintac.cl", "AnalistaPass123!"))
+    importacion = client.post(
+        "/api/cotizar",
+        headers=headers,
+        json={
+            "tipo_operacion": "Importación",
+            "puerto_origen": "Qingdao",
+            "puerto_destino": "San Antonio",
+            "tipo_contenedor": "40'",
+            "peso_toneladas": 10,
+        },
+    ).json()
+    exportacion = client.post(
+        "/api/cotizar",
+        headers=headers,
+        json={
+            "tipo_operacion": "Exportación",
+            "puerto_origen": "San Antonio",
+            "puerto_destino": "Callao (Peru)",
+            "tipo_contenedor": "20'",
+            "peso_toneladas": 10,
+        },
+    ).json()
+
+    by_reference = client.get(
+        f"/api/history?referencia={exportacion['referencia']}",
+        headers=headers,
+    ).json()
+    assert len(by_reference) == 1
+    assert by_reference[0]["referencia"] == exportacion["referencia"]
+
+    by_operation = client.get(
+        "/api/history?tipo_operacion=Importación",
+        headers=headers,
+    ).json()
+    assert len(by_operation) == 1
+    assert by_operation[0]["referencia"] == importacion["referencia"]
+
+    fecha_cotizacion = by_reference[0]["created_at"][:10]
+    by_date = client.get(
+        f"/api/history?fecha_desde={fecha_cotizacion}&fecha_hasta={fecha_cotizacion}",
+        headers=headers,
+    ).json()
+    assert len(by_date) == 2
 

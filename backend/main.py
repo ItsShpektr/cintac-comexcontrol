@@ -4,6 +4,7 @@ from fastapi.responses import StreamingResponse
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from contextlib import asynccontextmanager
+from datetime import date, datetime, time, timedelta, timezone
 from math import ceil
 from pathlib import Path
 from threading import Lock
@@ -11,7 +12,7 @@ from time import monotonic
 from sqlalchemy.exc import IntegrityError
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import func, text
+from sqlalchemy import func, inspect, text
 from sqlalchemy.orm import Session
 
 import models
@@ -56,6 +57,49 @@ def clear_login_attempts(identifier: str):
         _login_attempts.pop(identifier, None)
 
 
+PUERTOS_CHILE = {
+    "san antonio", "valparaiso", "valparaíso", "iquique", "antofagasta",
+    "san vicente", "coronel", "lirquen", "lirquén", "mejillones", "arica",
+    "puerto montt", "talcahuano", "coquimbo", "caldera", "punta arenas",
+}
+
+
+def inferir_tipo_operacion(
+    puerto_origen: str,
+    pais_origen: str | None,
+    puerto_destino: str,
+) -> str:
+    if (pais_origen or "").strip().casefold() == "chile":
+        return "Exportación"
+    if puerto_origen.strip().casefold() in PUERTOS_CHILE:
+        return "Exportación"
+    return "Importación"
+
+
+def ensure_cotizacion_columns():
+    inspector = inspect(engine)
+    if "cotizaciones" not in inspector.get_table_names():
+        return
+
+    existing = {column["name"] for column in inspector.get_columns("cotizaciones")}
+    statements = []
+    if "referencia" not in existing:
+        statements.append("ALTER TABLE cotizaciones ADD COLUMN referencia VARCHAR(30)")
+    if "tipo_operacion" not in existing:
+        statements.append(
+            "ALTER TABLE cotizaciones ADD COLUMN tipo_operacion VARCHAR(20) DEFAULT 'Importación'"
+        )
+    if "flete_local_usd" not in existing:
+        statements.append("ALTER TABLE cotizaciones ADD COLUMN flete_local_usd FLOAT")
+    if "gastos_puerto_usd" not in existing:
+        statements.append("ALTER TABLE cotizaciones ADD COLUMN gastos_puerto_usd FLOAT")
+
+    if statements:
+        with engine.begin() as connection:
+            for statement in statements:
+                connection.execute(text(statement))
+
+
 
 def bootstrap_admin(db: Session):
     if not settings.bootstrap_admin_email or not settings.bootstrap_admin_password:
@@ -78,6 +122,7 @@ def bootstrap_admin(db: Session):
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
+    ensure_cotizacion_columns()
     db = SessionLocal()
     try:
         bootstrap_admin(db)
@@ -247,12 +292,28 @@ def routes(
     if not active:
         return {"version_id": None, "origenes": [], "destinos": [], "rutas": []}
     rows = db.query(models.Tarifa).filter(models.Tarifa.version_id == active.id).all()
-    route_pairs = sorted({(row.puerto_origen, row.puerto_destino) for row in rows})
+    route_map = {}
+    for row in rows:
+        key = (row.puerto_origen, row.puerto_destino)
+        if key not in route_map:
+            route_map[key] = inferir_tipo_operacion(
+                row.puerto_origen,
+                row.pais_origen,
+                row.puerto_destino,
+            )
+    route_pairs = sorted(route_map)
     return {
         "version_id": active.id,
         "origenes": sorted({row.puerto_origen for row in rows}),
         "destinos": sorted({row.puerto_destino for row in rows}),
-        "rutas": [{"origen": origin, "destino": destination} for origin, destination in route_pairs],
+        "rutas": [
+            {
+                "origen": origin,
+                "destino": destination,
+                "tipo_operacion": route_map[(origin, destination)],
+            }
+            for origin, destination in route_pairs
+        ],
     }
 
 
@@ -274,10 +335,18 @@ def cotizar_flete(
     if not routes:
         raise HTTPException(status_code=404, detail="Ruta no encontrada en la versión activa de tarifas")
 
+    tipo_operacion = request.tipo_operacion or inferir_tipo_operacion(
+        routes[0].puerto_origen,
+        routes[0].pais_origen,
+        routes[0].puerto_destino,
+    )
+
     # Capacidad máxima según tipo de contenedor: 20' = 23 ton, 40' = 25 ton.
     capacidad_maxima = 23.0 if request.tipo_contenedor == "20'" else 25.0
     cantidad = max(1, ceil(request.peso_toneladas / capacidad_maxima))
     valor_carga = request.valor_carga_usd or 0.0
+    flete_local = request.flete_local_usd or 0.0
+    gastos_puerto = request.gastos_puerto_usd or 0.0
     alternatives = []
     for route in routes:
         if request.tipo_contenedor == "20'":
@@ -287,8 +356,10 @@ def cotizar_flete(
 
         flete_min = round(unit_min * cantidad, 2)
         flete_max = round(unit_max * cantidad, 2)
-        total_min = round(flete_min + valor_carga, 2)
-        total_max = round(flete_max + valor_carga, 2)
+        subtotal_logistico_min = round(flete_min + flete_local + gastos_puerto, 2)
+        subtotal_logistico_max = round(flete_max + flete_local + gastos_puerto, 2)
+        total_min = round(subtotal_logistico_min + valor_carga, 2)
+        total_max = round(subtotal_logistico_max + valor_carga, 2)
         item = {
             "tarifa_id": route.id,
             "tipo_ruta": route.tipo_ruta,
@@ -296,6 +367,10 @@ def cotizar_flete(
             "tarifa_max_usd": unit_max,
             "flete_min_usd": flete_min,
             "flete_max_usd": flete_max,
+            "flete_local_usd": request.flete_local_usd,
+            "gastos_puerto_usd": request.gastos_puerto_usd,
+            "subtotal_logistico_min_usd": subtotal_logistico_min,
+            "subtotal_logistico_max_usd": subtotal_logistico_max,
             "valor_carga_usd": request.valor_carga_usd,
             "total_min_usd": total_min,
             "total_max_usd": total_max,
@@ -315,6 +390,7 @@ def cotizar_flete(
     response = {
         "version_id": active.id,
         "version_archivo": active.nombre_archivo,
+        "tipo_operacion": tipo_operacion,
         "puerto_origen": request.puerto_origen,
         "puerto_destino": request.puerto_destino,
         "tipo_contenedor": request.tipo_contenedor,
@@ -323,12 +399,15 @@ def cotizar_flete(
         "contingencia_dias": request.contingencia_dias,
         "tipo_cambio_clp_usd": request.tipo_cambio_clp_usd,
         "valor_carga_usd": request.valor_carga_usd,
+        "flete_local_usd": request.flete_local_usd,
+        "gastos_puerto_usd": request.gastos_puerto_usd,
         "alternativas": alternatives,
     }
 
     quote = models.Cotizacion(
         usuario_id=current_user.id,
         version_id=active.id,
+        tipo_operacion=tipo_operacion,
         puerto_origen=request.puerto_origen,
         puerto_destino=request.puerto_destino,
         tipo_contenedor=request.tipo_contenedor,
@@ -336,35 +415,87 @@ def cotizar_flete(
         cantidad_contenedores=cantidad,
         contingencia_dias=request.contingencia_dias,
         tipo_cambio_clp_usd=request.tipo_cambio_clp_usd,
+        flete_local_usd=request.flete_local_usd,
+        gastos_puerto_usd=request.gastos_puerto_usd,
         resultado_json=response,
     )
     db.add(quote)
     db.flush()
-    audit(db, current_user.id, "COTIZAR", "cotizacion", quote.id, f"{request.puerto_origen} → {request.puerto_destino}")
-    db.commit()
+
+    referencia = f"COT-{datetime.now(timezone.utc).year}-{quote.id:04d}"
+    quote.referencia = referencia
     response["cotizacion_id"] = quote.id
+    response["referencia"] = referencia
+    quote.resultado_json = dict(response)
+
+    audit(
+        db,
+        current_user.id,
+        "COTIZAR",
+        "cotizacion",
+        quote.id,
+        f"{referencia} | {tipo_operacion}: {request.puerto_origen} → {request.puerto_destino}",
+    )
+    db.commit()
     return response
 
 
 @app.get("/api/history")
 def history(
+    referencia: str | None = None,
+    fecha_desde: date | None = None,
+    fecha_hasta: date | None = None,
+    tipo_operacion: str | None = None,
     current_user: models.Usuario = Depends(require_roles("Analista COMEX", "Jefatura COMEX", "Administrador")),
     db: Session = Depends(get_db),
 ):
     query = db.query(models.Cotizacion)
     if current_user.rol == "Analista COMEX":
         query = query.filter(models.Cotizacion.usuario_id == current_user.id)
-    rows = query.order_by(models.Cotizacion.created_at.desc()).limit(50).all()
+
+    if referencia and referencia.strip():
+        referencia_limpia = referencia.strip().lstrip("#")
+        if referencia_limpia.isdigit():
+            query = query.filter(
+                (models.Cotizacion.id == int(referencia_limpia))
+                | (models.Cotizacion.referencia.ilike(f"%{referencia_limpia}%"))
+            )
+        else:
+            query = query.filter(
+                models.Cotizacion.referencia.ilike(f"%{referencia_limpia}%")
+            )
+
+    if tipo_operacion in ("Importación", "Exportación"):
+        query = query.filter(models.Cotizacion.tipo_operacion == tipo_operacion)
+
+    if fecha_desde:
+        query = query.filter(
+            models.Cotizacion.created_at >= datetime.combine(fecha_desde, time.min)
+        )
+
+    if fecha_hasta:
+        query = query.filter(
+            models.Cotizacion.created_at
+            < datetime.combine(fecha_hasta + timedelta(days=1), time.min)
+        )
+
+    limite = 200 if any((referencia, fecha_desde, fecha_hasta, tipo_operacion)) else 50
+    rows = query.order_by(models.Cotizacion.created_at.desc()).limit(limite).all()
     return [{
         "id": row.id,
+        "referencia": row.referencia or f"COT-{row.created_at.year}-{row.id:04d}",
+        "tipo_operacion": row.tipo_operacion or "Importación",
         "usuario": row.usuario.nombre if row.usuario else "Desconocido",
         "ruta": f"{row.puerto_origen} → {row.puerto_destino}",
         "contenedor": row.tipo_contenedor,
         "cantidad": row.cantidad_contenedores,
         "peso_toneladas": row.peso_toneladas,
+        "flete_local_usd": row.flete_local_usd,
+        "gastos_puerto_usd": row.gastos_puerto_usd,
         "version_id": row.version_id,
         "created_at": row.created_at,
     } for row in rows]
+
 
 @app.get("/api/history/{cotizacion_id}/excel")
 def descargar_cotizacion_excel(
@@ -378,12 +509,7 @@ def descargar_cotizacion_excel(
     ),
     db: Session = Depends(get_db),
 ):
-    # 1. Buscar la cotización en PostgreSQL
-    cotizacion = db.query(models.Cotizacion).filter(
-        models.Cotizacion.id == cotizacion_id
-    ).first()
-
-    # 2. Comprobar que existe y que el usuario puede verla
+    cotizacion = db.query(models.Cotizacion).filter(models.Cotizacion.id == cotizacion_id).first()
     if (
         cotizacion is None
         or (
@@ -391,16 +517,12 @@ def descargar_cotizacion_excel(
             and cotizacion.usuario_id != current_user.id
         )
     ):
-        raise HTTPException(
-            status_code=404,
-            detail="Cotización no encontrada"
-        )
+        raise HTTPException(status_code=404, detail="Cotización no encontrada")
 
-    # 3. Recuperar los resultados originales
     datos = cotizacion.resultado_json or {}
     alternativas = datos.get("alternativas", [])
+    referencia = cotizacion.referencia or f"COT-{cotizacion.created_at.year}-{cotizacion.id:04d}"
 
-    # Evitar que los textos se interpreten como fórmulas Excel
     def texto_seguro(valor):
         if isinstance(valor, str) and valor.lstrip().startswith(
             ("=", "+", "-", "@")
@@ -408,7 +530,6 @@ def descargar_cotizacion_excel(
             return "'" + valor
         return valor
 
-    # 4. Crear el Excel
     libro = Workbook()
     hoja = libro.active
     hoja.title = "Cotizacion"
@@ -417,12 +538,10 @@ def descargar_cotizacion_excel(
         hoja.append([texto_seguro(v) for v in valores])
 
     agregar_fila("CINTAC - Cotización marítima")
-    agregar_fila("Número", cotizacion.id)
+    agregar_fila("Referencia", referencia)
+    agregar_fila("Operación", cotizacion.tipo_operacion or "Importación")
     agregar_fila("Usuario", cotizacion.usuario.nombre)
-    agregar_fila(
-        "Fecha",
-        cotizacion.created_at.strftime("%d-%m-%Y %H:%M")
-    )
+    agregar_fila("Fecha", cotizacion.created_at.strftime("%d-%m-%Y %H:%M"))
     agregar_fila("Puerto origen", cotizacion.puerto_origen)
     agregar_fila("Puerto destino", cotizacion.puerto_destino)
     agregar_fila("Contenedor", cotizacion.tipo_contenedor)
@@ -431,16 +550,28 @@ def descargar_cotizacion_excel(
     agregar_fila("Contingencia (días)", cotizacion.contingencia_dias)
     agregar_fila("Versión de tarifas", cotizacion.version_id)
     agregar_fila(
+        "Flete local (USD)",
+        cotizacion.flete_local_usd
+        if cotizacion.flete_local_usd is not None
+        else "No informado",
+    )
+    agregar_fila(
+        "Gastos en puerto (USD)",
+        cotizacion.gastos_puerto_usd
+        if cotizacion.gastos_puerto_usd is not None
+        else "No informado",
+    )
+    agregar_fila(
         "Valor carga (USD)",
         datos.get("valor_carga_usd")
         if datos.get("valor_carga_usd") is not None
-        else "No informado"
+        else "No informado",
     )
     agregar_fila(
         "Tipo de cambio (CLP/USD)",
         cotizacion.tipo_cambio_clp_usd
         if cotizacion.tipo_cambio_clp_usd is not None
-        else "No informado"
+        else "No informado",
     )
 
     agregar_fila()
@@ -448,14 +579,15 @@ def descargar_cotizacion_excel(
         "Tipo de ruta",
         "Tarifa mín. USD",
         "Tarifa máx. USD",
-        "Flete mín. USD",
-        "Flete máx. USD",
+        "Flete marítimo mín. USD",
+        "Flete marítimo máx. USD",
+        "Total referencial mín. USD",
+        "Total referencial máx. USD",
         "Tránsito mín.",
         "Tránsito máx.",
-        "Fuente"
     )
+    header_row = hoja.max_row
 
-    # 5. Agregar las alternativas guardadas
     for alternativa in alternativas:
         agregar_fila(
             alternativa.get("tipo_ruta"),
@@ -463,42 +595,29 @@ def descargar_cotizacion_excel(
             alternativa.get("tarifa_max_usd"),
             alternativa.get("flete_min_usd"),
             alternativa.get("flete_max_usd"),
+            alternativa.get("total_min_usd"),
+            alternativa.get("total_max_usd"),
             alternativa.get("transito_min_dias"),
             alternativa.get("transito_max_dias"),
-            alternativa.get("fuente")
         )
 
-    # 6. Darle formato
-    hoja["A1"].font = Font(
-        bold=True, size=16, color="E86824"
-    )
-
-    for celda in hoja[15]:
+    hoja["A1"].font = Font(bold=True, size=16, color="E86824")
+    for celda in hoja[header_row]:
         celda.font = Font(bold=True, color="FFFFFF")
-        celda.fill = PatternFill(
-            fill_type="solid",
-            fgColor="333333"
-        )
+        celda.fill = PatternFill(fill_type="solid", fgColor="333333")
 
-    hoja.column_dimensions["A"].width = 29
-    for columna in "BCDEFGH":
+    for columna in "ABCDEFGHI":
         hoja.column_dimensions[columna].width = 23
+    hoja.column_dimensions["A"].width = 29
 
-    # 7. Preparar la descarga
     archivo = BytesIO()
     libro.save(archivo)
     archivo.seek(0)
 
     return StreamingResponse(
         archivo,
-        media_type=(
-            "application/vnd.openxmlformats-officedocument."
-            "spreadsheetml.sheet"
-        ),
-        headers={
-            "Content-Disposition":
-                f'attachment; filename="cotizacion_{cotizacion.id}.xlsx"'
-        }
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{referencia}.xlsx"'},
     )
 
 

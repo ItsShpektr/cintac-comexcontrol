@@ -61,8 +61,10 @@ class Cotizacion(Base):
     __tablename__ = "cotizaciones"
 
     id = Column(Integer, primary_key=True, index=True)
+    referencia = Column(String(30), unique=True, index=True, nullable=True)
     usuario_id = Column(Integer, ForeignKey("usuarios.id"), nullable=False, index=True)
     version_id = Column(Integer, ForeignKey("versiones_tarifa.id"), nullable=False, index=True)
+    tipo_operacion = Column(String(20), nullable=False, default="Importación", index=True)
     puerto_origen = Column(String(120), nullable=False)
     puerto_destino = Column(String(120), nullable=False)
     tipo_contenedor = Column(String(10), nullable=False)
@@ -70,6 +72,8 @@ class Cotizacion(Base):
     cantidad_contenedores = Column(Integer, nullable=False)
     contingencia_dias = Column(Integer, nullable=False, default=0)
     tipo_cambio_clp_usd = Column(Float, nullable=True)
+    flete_local_usd = Column(Float, nullable=True)
+    gastos_puerto_usd = Column(Float, nullable=True)
     resultado_json = Column(JSON, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
 

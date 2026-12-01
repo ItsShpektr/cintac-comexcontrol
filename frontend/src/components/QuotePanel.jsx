@@ -13,6 +13,7 @@ function money(value, currency = 'USD') {
 export default function QuotePanel() {
   const [catalog, setCatalog] = useState({ version_id: null, origenes: [], destinos: [], rutas: [] })
   const [form, setForm] = useState({
+    tipo_operacion: 'Importación',
     puerto_origen: '',
     puerto_destino: '',
     tipo_contenedor: "20'",
@@ -20,6 +21,8 @@ export default function QuotePanel() {
     unidad_peso: 'ton',
     contingencia_dias: 0,
     tipo_cambio_clp_usd: '',
+    flete_local_usd: '',
+    gastos_puerto_usd: '',
     valor_carga_usd: '',
   })
   const [result, setResult] = useState(null)
@@ -32,14 +35,25 @@ export default function QuotePanel() {
       .catch((err) => setError(err.message))
   }, [])
 
+  const routesForOperation = useMemo(() => {
+    return catalog.rutas.filter(
+      (route) => (route.tipo_operacion || 'Importación') === form.tipo_operacion,
+    )
+  }, [catalog.rutas, form.tipo_operacion])
+
+  const originsForOperation = useMemo(
+    () => [...new Set(routesForOperation.map((route) => route.origen))].sort(),
+    [routesForOperation],
+  )
+
   const destinationsForOrigin = useMemo(() => {
     if (!form.puerto_origen) return []
     return [...new Set(
-      catalog.rutas
+      routesForOperation
         .filter((route) => route.origen === form.puerto_origen)
         .map((route) => route.destino),
     )].sort()
-  }, [catalog.rutas, form.puerto_origen])
+  }, [routesForOperation, form.puerto_origen])
 
   const weightInTons = useMemo(() => {
     const value = Number(form.peso)
@@ -48,14 +62,21 @@ export default function QuotePanel() {
   }, [form.peso, form.unidad_peso])
 
   const capacidadContenedor = form.tipo_contenedor === "20'" ? 23 : 25
+  const maxContenedoresBarco = form.tipo_contenedor === "20'" ? 24000 : 12000
+  const maxToneladasBarco = maxContenedoresBarco * capacidadContenedor
   const containerCount = useMemo(
     () => (weightInTons > 0 ? Math.ceil(weightInTons / capacidadContenedor) : 0),
     [weightInTons, capacidadContenedor],
   )
+  const excedeBarco = containerCount > maxContenedoresBarco
 
   const update = (key, value) => {
     setForm((current) => {
       const next = { ...current, [key]: value }
+      if (key === 'tipo_operacion') {
+        next.puerto_origen = ''
+        next.puerto_destino = ''
+      }
       if (key === 'puerto_origen') next.puerto_destino = ''
       return next
     })
@@ -63,18 +84,25 @@ export default function QuotePanel() {
 
   const submit = async (event) => {
     event.preventDefault()
+    if (excedeBarco) {
+      setError(`La carga supera el máximo permitido por barco (${maxContenedoresBarco.toLocaleString('es-CL')} contenedores de ${form.tipo_contenedor} / ${maxToneladasBarco.toLocaleString('es-CL')} ton).`)
+      return
+    }
     setLoading(true)
     setError('')
     setResult(null)
 
     try {
       const payload = {
+        tipo_operacion: form.tipo_operacion,
         puerto_origen: form.puerto_origen,
         puerto_destino: form.puerto_destino,
         tipo_contenedor: form.tipo_contenedor,
         peso_toneladas: weightInTons,
         contingencia_dias: Number(form.contingencia_dias || 0),
         tipo_cambio_clp_usd: form.tipo_cambio_clp_usd ? Number(form.tipo_cambio_clp_usd) : null,
+        flete_local_usd: form.flete_local_usd === '' ? null : Number(form.flete_local_usd),
+        gastos_puerto_usd: form.gastos_puerto_usd === '' ? null : Number(form.gastos_puerto_usd),
         valor_carga_usd: form.valor_carga_usd === '' ? null : Number(form.valor_carga_usd),
       }
 
@@ -100,6 +128,7 @@ export default function QuotePanel() {
       "'": '&#39;',
     })[character])
     const fecha = new Date().toLocaleString('es-CL')
+    const referencia = result.referencia || `#${result.cotizacion_id}`
     const peso = Number(result.peso_toneladas ?? weightInTons)
     const pesoKg = peso * 1000
     const capacidadPorContenedor = result.tipo_contenedor === "20'" ? 23 : 25
@@ -139,6 +168,8 @@ export default function QuotePanel() {
       .join('')
 
     const tipoCambio = result.tipo_cambio_clp_usd
+    const fleteLocal = Number(result.flete_local_usd || 0)
+    const gastosPuerto = Number(result.gastos_puerto_usd || 0)
     const valorCarga = Number(result.valor_carga_usd || 0)
     const win = window.open('', '_blank', 'width=1100,height=850')
     if (!win) {
@@ -151,7 +182,7 @@ export default function QuotePanel() {
       <html lang="es">
       <head>
         <meta charset="UTF-8" />
-        <title>Informe Cotización #${escapeHtml(result.cotizacion_id)}</title>
+        <title>Informe Cotización ${escapeHtml(referencia)}</title>
         <style>
           body { font-family: Arial, sans-serif; color: #0f172a; padding: 32px; max-width: 1100px; margin: auto; }
           .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px; }
@@ -171,30 +202,33 @@ export default function QuotePanel() {
       </head>
       <body>
         <div class="header">
-          <div><h1>CINTAC ComexControl</h1><p>Informe Técnico y Referencial de Cotización Marítima</p></div>
-          <div class="meta"><div><strong>Cotización #${escapeHtml(result.cotizacion_id)}</strong></div><div>Versión tarifario: #${escapeHtml(result.version_id ?? '—')}</div><div>Emitido: ${escapeHtml(fecha)}</div></div>
+          <div><h1>CINTAC ComexControl</h1><p>Informe Técnico y Referencial de Cotización Marítima (${escapeHtml(result.tipo_operacion)})</p></div>
+          <div class="meta"><div><strong>${escapeHtml(referencia)}</strong></div><div>Versión tarifario: #${escapeHtml(result.version_id ?? '—')}</div><div>Emitido: ${escapeHtml(fecha)}</div></div>
         </div>
         <div class="section-title">1. Parámetros de la operación</div>
         <div class="summary">
+          <div><strong>Operación:</strong> ${escapeHtml(result.tipo_operacion)}</div>
           <div><strong>Ruta:</strong> ${escapeHtml(result.puerto_origen)} → ${escapeHtml(result.puerto_destino)}</div>
           <div><strong>Equipamiento:</strong> ${escapeHtml(result.cantidad_contenedores)} × contenedor ${escapeHtml(result.tipo_contenedor)} (máx. ${capacidadPorContenedor} ton c/u)</div>
           <div><strong>Peso de carga:</strong> ${formatNumber(peso)} ton (${formatNumber(pesoKg, 0)} kg)</div>
           <div><strong>Contingencia:</strong> ${escapeHtml(result.contingencia_dias)} día(s)</div>
-          <div><strong>Valor declarado de carga:</strong> ${valorCarga > 0 ? money(valorCarga) : 'No informado (US$0)'}</div>
+          <div><strong>Flete local (opcional):</strong> ${fleteLocal > 0 ? money(fleteLocal) : 'No informado'}</div>
+          <div><strong>Gastos en puerto (opcional):</strong> ${gastosPuerto > 0 ? money(gastosPuerto) : 'No informado'}</div>
+          <div><strong>Valor declarado de mercancía:</strong> ${valorCarga > 0 ? money(valorCarga) : 'No informado'}</div>
           <div><strong>Tipo de cambio aplicado:</strong> ${tipoCambio ? `${money(tipoCambio, 'CLP')} / USD` : 'No aplicado'}</div>
         </div>
         <div class="section-title">2. Trazabilidad del cubicaje y fórmulas</div>
         <div class="formula-box">
           <div><strong>Contenedores requeridos:</strong> techo(${formatNumber(peso)} ton ÷ ${capacidadPorContenedor} ton/cont.) = ${escapeHtml(result.cantidad_contenedores)} contenedor(es).</div>
           <div><strong>Capacidad total:</strong> ${formatNumber(capacidadTotal)} ton. <strong>Ocupación estimada:</strong> ${formatNumber(ocupacionPct, 1)}% (${formatNumber(peso)} ÷ ${formatNumber(capacidadTotal)} ton).</div>
-          <div><strong>Total referencial USD:</strong> flete (${result.cantidad_contenedores} × tarifa unitaria) + valor declarado de carga${valorCarga > 0 ? ` (${money(valorCarga)})` : ' (US$0)'}; el valor de carga es un dato declarado, no un cobro de flete.</div>
+          <div><strong>Total referencial USD:</strong> flete marítimo + flete local (${money(fleteLocal)}) + gastos en puerto (${money(gastosPuerto)}) + valor mercancía (${money(valorCarga)}).</div>
           ${tipoCambio ? `<div><strong>Conversión CLP:</strong> total referencial USD × ${money(tipoCambio, 'CLP')} por USD.</div>` : ''}
         </div>
         <table>
-          <thead><tr><th>Alternativa</th><th>Tarifa unitaria USD/cont.</th><th>Subtotal flete USD</th><th>Total referencial USD*</th><th>Total referencial CLP*</th><th>Flete USD/ton</th><th>Tránsito estimado</th></tr></thead>
+          <thead><tr><th>Alternativa</th><th>Tarifa unitaria USD/cont.</th><th>Flete marítimo USD</th><th>Total referencial USD*</th><th>Total referencial CLP*</th><th>Flete USD/ton</th><th>Tránsito estimado</th></tr></thead>
           <tbody>${filasAlternativas}</tbody>
         </table>
-        <div class="note"><strong>Nota:</strong> Valores correspondientes a <strong>flete internacional sin IVA</strong>. *El total referencial suma el flete y, cuando se informa, el valor declarado de la carga; no representa impuestos ni otros costos locales. Las alternativas se presentan para comparación y el sistema no decide automáticamente cuál es la mejor.</div>
+        <div class="note"><strong>Nota:</strong> Valores correspondientes a <strong>flete internacional sin IVA</strong>. *El total referencial incorpora únicamente los costos locales, gastos portuarios y valor de mercancía declarados opcionalmente por el analista.</div>
         <script>window.onload = function () { window.print(); };</script>
       </body>
       </html>
@@ -217,19 +251,39 @@ export default function QuotePanel() {
         <div className="panel-heading">
           <div>
             <h3>Nueva cotización</h3>
-            <p className="muted">El sistema estima automáticamente los contenedores según su capacidad: 23 ton para 20 pies y 25 ton para 40 pies.</p>
+            <p className="muted">
+              Capacidad por contenedor: 23 ton (20’) y 25 ton (40’). Tope máximo por buque: 24.000 cont. de 20’ o 12.000 cont. de 40’.
+            </p>
           </div>
           <span className="status-pill">Versión #{catalog.version_id || '—'}</span>
         </div>
 
+        <div style={{ display: 'flex', gap: '10px', marginBottom: '18px' }}>
+          {['Importación', 'Exportación'].map((operation) => (
+            <button
+              key={operation}
+              type="button"
+              className={form.tipo_operacion === operation ? 'button button-primary' : 'button'}
+              onClick={() => update('tipo_operacion', operation)}
+            >
+              {operation}
+            </button>
+          ))}
+        </div>
+
         {error && <div className="alert alert-error">{error}</div>}
+        {catalog.version_id && originsForOperation.length === 0 && (
+          <div className="alert alert-error">
+            No hay rutas de {form.tipo_operacion} cargadas en el tarifario activo.
+          </div>
+        )}
 
         <form className="quote-grid" onSubmit={submit}>
           <label className="field">
-            <span>Puerto de origen</span>
+            <span>Puerto de origen ({form.tipo_operacion})</span>
             <select value={form.puerto_origen} onChange={(e) => update('puerto_origen', e.target.value)} required>
               <option value="">Seleccione un origen</option>
-              {catalog.origenes.map((origin) => <option key={origin}>{origin}</option>)}
+              {originsForOperation.map((origin) => <option key={origin}>{origin}</option>)}
             </select>
           </label>
 
@@ -249,8 +303,8 @@ export default function QuotePanel() {
           <label className="field">
             <span>Tipo de contenedor</span>
             <select value={form.tipo_contenedor} onChange={(e) => update('tipo_contenedor', e.target.value)}>
-              <option value="20'">20 pies</option>
-              <option value="40'">40 pies</option>
+              <option value="20'">20 pies (máx. 23 ton / 24.000 por buque)</option>
+              <option value="40'">40 pies (máx. 25 ton / 12.000 por buque)</option>
             </select>
           </label>
 
@@ -260,7 +314,7 @@ export default function QuotePanel() {
               <input
                 type="number"
                 min="0.01"
-                max={form.unidad_peso === 'kg' ? '10000000' : '10000'}
+                max={form.unidad_peso === 'kg' ? String(maxToneladasBarco * 1000) : String(maxToneladasBarco)}
                 step="0.01"
                 value={form.peso}
                 onChange={(e) => update('peso', e.target.value)}
@@ -272,11 +326,50 @@ export default function QuotePanel() {
                 <option value="kg">kg</option>
               </select>
             </div>
-            <small>
+            <small style={excedeBarco ? { color: '#b91c1c', fontWeight: 600 } : undefined}>
               {weightInTons > 0
-                ? `${weightInTons.toFixed(3)} ton · ${containerCount} contenedor(es) estimados`
+                ? `${weightInTons.toLocaleString('es-CL', { maximumFractionDigits: 3 })} ton · ${containerCount.toLocaleString('es-CL')} contenedor(es)${excedeBarco ? ` (Supera tope de ${maxContenedoresBarco.toLocaleString('es-CL')})` : ''}`
                 : `Máximo ${capacidadContenedor} ton por contenedor`}
             </small>
+          </label>
+
+          <label className="field">
+            <span>Flete local (USD, opcional)</span>
+            <input
+              type="number"
+              min="0"
+              max="100000000"
+              step="0.01"
+              value={form.flete_local_usd}
+              onChange={(e) => update('flete_local_usd', e.target.value)}
+              placeholder="Opcional"
+            />
+          </label>
+
+          <label className="field">
+            <span>Gastos en el puerto (USD, opcional)</span>
+            <input
+              type="number"
+              min="0"
+              max="100000000"
+              step="0.01"
+              value={form.gastos_puerto_usd}
+              onChange={(e) => update('gastos_puerto_usd', e.target.value)}
+              placeholder="Opcional"
+            />
+          </label>
+
+          <label className="field">
+            <span>Valor de la mercancía (USD, opcional)</span>
+            <input
+              type="number"
+              min="0"
+              max="100000000"
+              step="0.01"
+              value={form.valor_carga_usd}
+              onChange={(e) => update('valor_carga_usd', e.target.value)}
+              placeholder="Opcional (si solo cotiza flete, dejar vacío)"
+            />
           </label>
 
           <label className="field">
@@ -288,12 +381,6 @@ export default function QuotePanel() {
               value={form.contingencia_dias}
               onChange={(e) => update('contingencia_dias', e.target.value)}
             />
-          </label>
-
-          <label className="field">
-            <span>Valor declarado de la carga (USD, opcional)</span>
-            <input type="number" min="0" max="10000000" step="0.01" value={form.valor_carga_usd}
-              onChange={(e) => update('valor_carga_usd', e.target.value)} placeholder="Se puede dejar en blanco" />
           </label>
 
           <label className="field">
@@ -309,8 +396,8 @@ export default function QuotePanel() {
             <small>El sistema no inventa ni descarga automáticamente un tipo de cambio.</small>
           </label>
 
-          <button className="button button-primary quote-submit" type="submit" disabled={loading || !catalog.version_id}>
-            <Calculator size={18} /> {loading ? 'Calculando…' : 'Calcular cotización'}
+          <button className="button button-primary quote-submit" type="submit" disabled={loading || !catalog.version_id || excedeBarco}>
+            <Calculator size={18} /> {loading ? 'Calculando…' : `Calcular ${form.tipo_operacion.toLowerCase()}`}
           </button>
         </form>
       </section>
@@ -318,7 +405,8 @@ export default function QuotePanel() {
       {result && (
         <section className="panel">
           <div className="result-summary" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
-            <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
+              <span className="status-pill">{result.referencia} · {result.tipo_operacion}</span>
               <div><Route size={20} /><span>{result.puerto_origen} → {result.puerto_destino}</span></div>
               <div><Container size={20} /><span>{result.cantidad_contenedores} contenedor(es) de {result.tipo_contenedor}</span></div>
             </div>
@@ -335,11 +423,17 @@ export default function QuotePanel() {
                 </div>
                 <div className="result-meta">
                   <span>Flete marítimo ({result.cantidad_contenedores} × {result.tipo_contenedor}): {money(item.flete_min_usd)} – {money(item.flete_max_usd)}</span>
+                  {result.flete_local_usd > 0 && (
+                    <span>Flete local: {money(result.flete_local_usd)}</span>
+                  )}
+                  {result.gastos_puerto_usd > 0 && (
+                    <span>Gastos en puerto: {money(result.gastos_puerto_usd)}</span>
+                  )}
                   {result.valor_carga_usd > 0 && (
-                    <span>Valor declarado de la carga: {money(result.valor_carga_usd)}</span>
+                    <span>Valor declarado de mercancía: {money(result.valor_carga_usd)}</span>
                   )}
                 </div>
-                <div className="price-range">Total referencial (flete + valor declarado): {money(item.total_min_usd)} – {money(item.total_max_usd)}</div>
+                <div className="price-range">Total referencial: {money(item.total_min_usd)} – {money(item.total_max_usd)}</div>
                 {item.total_min_clp != null && item.total_max_clp != null && (
                   <div className="clp-range">
                     Aprox. {money(item.total_min_clp, 'CLP')} – {money(item.total_max_clp, 'CLP')}
@@ -354,7 +448,7 @@ export default function QuotePanel() {
           </div>
 
           <p className="footnote">
-            Cotización #{result.cotizacion_id}. Valores correspondientes a flete internacional sin IVA. Las alternativas se presentan para comparación; el sistema no decide automáticamente cuál es la mejor.
+            Referencia {result.referencia} ({result.tipo_operacion}). Valores correspondientes a flete internacional sin IVA.
           </p>
         </section>
       )}
