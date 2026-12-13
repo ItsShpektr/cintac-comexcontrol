@@ -75,6 +75,33 @@ def inferir_tipo_operacion(
     return "Importación"
 
 
+def resolver_paises_ruta(
+    route: models.Tarifa | None,
+    puerto_origen: str,
+    puerto_destino: str,
+    tipo_operacion: str | None = None,
+) -> tuple[str | None, str | None]:
+    pais_origen = (getattr(route, "pais_origen", None) or "").strip() or None
+    if not pais_origen and (
+        puerto_origen.strip().casefold() in PUERTOS_CHILE
+        or tipo_operacion == "Exportación"
+    ):
+        pais_origen = "Chile"
+
+    pais_destino = (getattr(route, "pais_destino", None) or "").strip() or None
+    if not pais_destino and (
+        puerto_destino.strip().casefold() in PUERTOS_CHILE
+        or tipo_operacion == "Importación"
+    ):
+        pais_destino = "Chile"
+
+    return pais_origen, pais_destino
+
+
+def formatear_puerto_pais(puerto: str, pais: str | None) -> str:
+    return f"{puerto} ({pais})" if pais else puerto
+
+
 def resolver_contenedor(
     request: schemas.CotizacionRequest,
     routes: list[models.Tarifa],
@@ -369,6 +396,12 @@ def cotizar_flete(
         routes[0].pais_origen,
         routes[0].puerto_destino,
     )
+    pais_origen, pais_destino = resolver_paises_ruta(
+        routes[0],
+        request.puerto_origen,
+        request.puerto_destino,
+        tipo_operacion,
+    )
 
     contenedor_elegido, cantidad, modo_contenedor, motivo_contenedor = resolver_contenedor(
         request, routes
@@ -421,7 +454,9 @@ def cotizar_flete(
         "version_archivo": active.nombre_archivo,
         "tipo_operacion": tipo_operacion,
         "puerto_origen": request.puerto_origen,
+        "pais_origen": pais_origen,
         "puerto_destino": request.puerto_destino,
+        "pais_destino": pais_destino,
         "tipo_contenedor": contenedor_elegido,
         "modo_contenedor": modo_contenedor,
         "motivo_contenedor": motivo_contenedor,
@@ -514,20 +549,58 @@ def history(
 
     limite = 200 if any((referencia, fecha_desde, fecha_hasta, tipo_operacion)) else 50
     rows = query.order_by(models.Cotizacion.created_at.desc()).limit(limite).all()
-    return [{
-        "id": row.id,
-        "referencia": row.referencia or f"COT-{row.created_at.year}-{row.id:04d}",
-        "tipo_operacion": row.tipo_operacion or "Importación",
-        "usuario": row.usuario.nombre if row.usuario else "Desconocido",
-        "ruta": f"{row.puerto_origen} → {row.puerto_destino}",
-        "contenedor": row.tipo_contenedor,
-        "cantidad": row.cantidad_contenedores,
-        "peso_toneladas": row.peso_toneladas,
-        "flete_local_usd": row.flete_local_usd,
-        "gastos_puerto_usd": row.gastos_puerto_usd,
-        "version_id": row.version_id,
-        "created_at": row.created_at,
-    } for row in rows]
+
+    version_ids = {row.version_id for row in rows if row.version_id is not None}
+    tarifas_map: dict[tuple[int, str, str], models.Tarifa] = {}
+    if version_ids:
+        for tarifa in db.query(models.Tarifa).filter(
+            models.Tarifa.version_id.in_(version_ids)
+        ).all():
+            tarifas_map[
+                (
+                    tarifa.version_id,
+                    tarifa.puerto_origen.lower(),
+                    tarifa.puerto_destino.lower(),
+                )
+            ] = tarifa
+
+    items = []
+    for row in rows:
+        datos = row.resultado_json or {}
+        pais_origen = datos.get("pais_origen")
+        pais_destino = datos.get("pais_destino")
+        if not pais_origen or not pais_destino:
+            tarifa_ref = tarifas_map.get(
+                (row.version_id, row.puerto_origen.lower(), row.puerto_destino.lower())
+            )
+            calc_origen, calc_destino = resolver_paises_ruta(
+                tarifa_ref,
+                row.puerto_origen,
+                row.puerto_destino,
+                row.tipo_operacion,
+            )
+            pais_origen = pais_origen or calc_origen
+            pais_destino = pais_destino or calc_destino
+
+        origen_label = formatear_puerto_pais(row.puerto_origen, pais_origen)
+        destino_label = formatear_puerto_pais(row.puerto_destino, pais_destino)
+        items.append({
+            "id": row.id,
+            "referencia": row.referencia or f"COT-{row.created_at.year}-{row.id:04d}",
+            "tipo_operacion": row.tipo_operacion or "Importación",
+            "usuario": row.usuario.nombre if row.usuario else "Desconocido",
+            "ruta": f"{origen_label} → {destino_label}",
+            "pais_origen": pais_origen,
+            "pais_destino": pais_destino,
+            "contenedor": row.tipo_contenedor,
+            "cantidad": row.cantidad_contenedores,
+            "peso_toneladas": row.peso_toneladas,
+            "flete_local_usd": row.flete_local_usd,
+            "gastos_puerto_usd": row.gastos_puerto_usd,
+            "version_id": row.version_id,
+            "created_at": row.created_at,
+        })
+    return items
 
 
 @app.get("/api/history/{cotizacion_id}/excel")
@@ -556,6 +629,23 @@ def descargar_cotizacion_excel(
     alternativas = datos.get("alternativas", [])
     referencia = cotizacion.referencia or f"COT-{cotizacion.created_at.year}-{cotizacion.id:04d}"
 
+    pais_origen = datos.get("pais_origen")
+    pais_destino = datos.get("pais_destino")
+    if not pais_origen or not pais_destino:
+        tarifa_ref = db.query(models.Tarifa).filter(
+            models.Tarifa.version_id == cotizacion.version_id,
+            func.lower(models.Tarifa.puerto_origen) == cotizacion.puerto_origen.lower(),
+            func.lower(models.Tarifa.puerto_destino) == cotizacion.puerto_destino.lower(),
+        ).first()
+        calc_origen, calc_destino = resolver_paises_ruta(
+            tarifa_ref,
+            cotizacion.puerto_origen,
+            cotizacion.puerto_destino,
+            cotizacion.tipo_operacion,
+        )
+        pais_origen = pais_origen or calc_origen
+        pais_destino = pais_destino or calc_destino
+
     def texto_seguro(valor):
         if isinstance(valor, str) and valor.lstrip().startswith(
             ("=", "+", "-", "@")
@@ -575,8 +665,18 @@ def descargar_cotizacion_excel(
     agregar_fila("Operación", cotizacion.tipo_operacion or "Importación")
     agregar_fila("Usuario", cotizacion.usuario.nombre)
     agregar_fila("Fecha", cotizacion.created_at.strftime("%d-%m-%Y %H:%M"))
-    agregar_fila("Puerto origen", cotizacion.puerto_origen)
-    agregar_fila("Puerto destino", cotizacion.puerto_destino)
+    agregar_fila(
+        "Puerto origen",
+        formatear_puerto_pais(cotizacion.puerto_origen, pais_origen),
+    )
+    if pais_origen:
+        agregar_fila("País origen", pais_origen)
+    agregar_fila(
+        "Puerto destino",
+        formatear_puerto_pais(cotizacion.puerto_destino, pais_destino),
+    )
+    if pais_destino:
+        agregar_fila("País destino", pais_destino)
     agregar_fila("Contenedor", cotizacion.tipo_contenedor)
     if datos.get("motivo_contenedor"):
         agregar_fila("Selección contenedor", datos["motivo_contenedor"])
