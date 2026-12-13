@@ -5,7 +5,6 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta, timezone
-from math import ceil
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -76,6 +75,51 @@ def inferir_tipo_operacion(
     return "Importación"
 
 
+def resolver_contenedor(
+    request: schemas.CotizacionRequest,
+    routes: list[models.Tarifa],
+) -> tuple[str, int, str, str | None]:
+    cant_20 = schemas.calcular_contenedores(request.peso_toneladas, "20'", request.volumen_m3)
+    cant_40 = schemas.calcular_contenedores(request.peso_toneladas, "40'", request.volumen_m3)
+
+    if request.tipo_contenedor == "20'":
+        return "20'", cant_20, "manual", None
+    if request.tipo_contenedor == "40'":
+        return "40'", cant_40, "manual", None
+
+    valido_20 = (not request.piezas_largas) and (cant_20 <= schemas.MAX_CONTENEDORES_20)
+    valido_40 = cant_40 <= schemas.MAX_CONTENEDORES_40
+
+    if not valido_20 and valido_40:
+        if request.piezas_largas:
+            motivo = f"Asignado automáticamente: {cant_40} × 40' (piezas > 5,8 m exceden el largo de 20')."
+        else:
+            motivo = f"Asignado automáticamente: {cant_40} × 40' ({cant_20:,} × 20' supera el tope de 24.000 por buque)."
+        return "40'", cant_40, "auto", motivo
+
+    if valido_20 and not valido_40:
+        motivo = f"Asignado automáticamente: {cant_20} × 20' ({cant_40:,} × 40' supera el tope de 12.000 por buque)."
+        return "20'", cant_20, "auto", motivo
+
+    costo_20_min = min(r.tarifa_20_min * cant_20 for r in routes)
+    costo_40_min = min(r.tarifa_40_min * cant_40 for r in routes)
+    costo_20_max = min(r.tarifa_20_max * cant_20 for r in routes)
+    costo_40_max = min(r.tarifa_40_max * cant_40 for r in routes)
+
+    if (costo_40_min, costo_40_max) < (costo_20_min, costo_20_max):
+        motivo = (
+            f"Asignado automáticamente: {cant_40} × 40' "
+            f"(flete desde US${costo_40_min:,.2f}, más económico que {cant_20} × 20' desde US${costo_20_min:,.2f})."
+        )
+        return "40'", cant_40, "auto", motivo
+
+    motivo = (
+        f"Asignado automáticamente: {cant_20} × 20' "
+        f"(flete desde US${costo_20_min:,.2f}, más económico que {cant_40} × 40' desde US${costo_40_min:,.2f})."
+    )
+    return "20'", cant_20, "auto", motivo
+
+
 def ensure_cotizacion_columns():
     inspector = inspect(engine)
     if "cotizaciones" not in inspector.get_table_names():
@@ -98,7 +142,6 @@ def ensure_cotizacion_columns():
         with engine.begin() as connection:
             for statement in statements:
                 connection.execute(text(statement))
-
 
 
 def bootstrap_admin(db: Session):
@@ -149,18 +192,6 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
-"""
-
-# ESTO ES PARA LOCAL
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000"],
-    allow_credentials=True, # Cámbialo a True si usas credenciales/cookies
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-"""
-
 
 
 @app.middleware("http")
@@ -183,7 +214,6 @@ def audit(db: Session, user_id: int | None, action: str, resource: str, resource
         recurso_id=str(resource_id) if resource_id is not None else None,
         detalle=detail,
     ))
-
 
 
 @app.get("/")
@@ -229,6 +259,7 @@ def login(user: schemas.UsuarioLogin, request: Request, db: Session = Depends(ge
 def me(current_user: models.Usuario = Depends(get_current_user)):
     return current_user
 
+
 @app.get("/api/tariffs/active")
 def ver_tarifario(
     current_user: models.Usuario = Depends(
@@ -240,7 +271,6 @@ def ver_tarifario(
     ),
     db: Session = Depends(get_db),
 ):
-    # Buscar la versión de tarifas activa
     version = db.query(models.VersionTarifa).filter(
         models.VersionTarifa.estado == "ACTIVA"
     ).first()
@@ -252,7 +282,6 @@ def ver_tarifario(
             "tarifas": []
         }
 
-    # Recuperar las tarifas guardadas en la base de datos
     tarifas = db.query(models.Tarifa).filter(
         models.Tarifa.version_id == version.id
     ).order_by(
@@ -341,15 +370,15 @@ def cotizar_flete(
         routes[0].puerto_destino,
     )
 
-    # Capacidad máxima según tipo de contenedor: 20' = 23 ton, 40' = 25 ton.
-    capacidad_maxima = 23.0 if request.tipo_contenedor == "20'" else 25.0
-    cantidad = max(1, ceil(request.peso_toneladas / capacidad_maxima))
+    contenedor_elegido, cantidad, modo_contenedor, motivo_contenedor = resolver_contenedor(
+        request, routes
+    )
     valor_carga = request.valor_carga_usd or 0.0
     flete_local = request.flete_local_usd or 0.0
     gastos_puerto = request.gastos_puerto_usd or 0.0
     alternatives = []
     for route in routes:
-        if request.tipo_contenedor == "20'":
+        if contenedor_elegido == "20'":
             unit_min, unit_max = route.tarifa_20_min, route.tarifa_20_max
         else:
             unit_min, unit_max = route.tarifa_40_min, route.tarifa_40_max
@@ -393,8 +422,12 @@ def cotizar_flete(
         "tipo_operacion": tipo_operacion,
         "puerto_origen": request.puerto_origen,
         "puerto_destino": request.puerto_destino,
-        "tipo_contenedor": request.tipo_contenedor,
+        "tipo_contenedor": contenedor_elegido,
+        "modo_contenedor": modo_contenedor,
+        "motivo_contenedor": motivo_contenedor,
         "peso_toneladas": request.peso_toneladas,
+        "volumen_m3": request.volumen_m3,
+        "piezas_largas": request.piezas_largas,
         "cantidad_contenedores": cantidad,
         "contingencia_dias": request.contingencia_dias,
         "tipo_cambio_clp_usd": request.tipo_cambio_clp_usd,
@@ -410,7 +443,7 @@ def cotizar_flete(
         tipo_operacion=tipo_operacion,
         puerto_origen=request.puerto_origen,
         puerto_destino=request.puerto_destino,
-        tipo_contenedor=request.tipo_contenedor,
+        tipo_contenedor=contenedor_elegido,
         peso_toneladas=request.peso_toneladas,
         cantidad_contenedores=cantidad,
         contingencia_dias=request.contingencia_dias,
@@ -434,7 +467,7 @@ def cotizar_flete(
         "COTIZAR",
         "cotizacion",
         quote.id,
-        f"{referencia} | {tipo_operacion}: {request.puerto_origen} → {request.puerto_destino}",
+        f"{referencia} | {tipo_operacion}: {request.puerto_origen} → {request.puerto_destino} ({cantidad}x{contenedor_elegido} {modo_contenedor})",
     )
     db.commit()
     return response
@@ -545,7 +578,11 @@ def descargar_cotizacion_excel(
     agregar_fila("Puerto origen", cotizacion.puerto_origen)
     agregar_fila("Puerto destino", cotizacion.puerto_destino)
     agregar_fila("Contenedor", cotizacion.tipo_contenedor)
+    if datos.get("motivo_contenedor"):
+        agregar_fila("Selección contenedor", datos["motivo_contenedor"])
     agregar_fila("Peso (ton)", cotizacion.peso_toneladas)
+    if datos.get("volumen_m3") is not None:
+        agregar_fila("Volumen (m3)", datos["volumen_m3"])
     agregar_fila("Cantidad", cotizacion.cantidad_contenedores)
     agregar_fila("Contingencia (días)", cotizacion.contingencia_dias)
     agregar_fila("Versión de tarifas", cotizacion.version_id)
@@ -619,7 +656,6 @@ def descargar_cotizacion_excel(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{referencia}.xlsx"'},
     )
-
 
 
 @app.get("/api/admin/users", response_model=list[schemas.UsuarioPublico])
