@@ -347,7 +347,7 @@ export default function QuotePanel() {
             </select>
             {conflictoLargoManual20 && (
               <small style={{ color: '#b91c1c', fontWeight: 600 }}>
-                Piezas > 5,8 m requieren 40’ o modo Automático.
+                Piezas {'>'} 5,8 m requieren 40’ o modo Automático.
               </small>
             )}
           </label>
