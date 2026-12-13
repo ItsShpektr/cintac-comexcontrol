@@ -16,9 +16,11 @@ export default function QuotePanel() {
     tipo_operacion: 'Importación',
     puerto_origen: '',
     puerto_destino: '',
-    tipo_contenedor: "20'",
+    tipo_contenedor: 'auto',
     peso: '',
     unidad_peso: 'ton',
+    volumen_m3: '',
+    piezas_largas: false,
     contingencia_dias: 0,
     tipo_cambio_clp_usd: '',
     flete_local_usd: '',
@@ -61,14 +63,41 @@ export default function QuotePanel() {
     return form.unidad_peso === 'kg' ? value / 1000 : value
   }, [form.peso, form.unidad_peso])
 
-  const capacidadContenedor = form.tipo_contenedor === "20'" ? 23 : 25
-  const maxContenedoresBarco = form.tipo_contenedor === "20'" ? 24000 : 12000
-  const maxToneladasBarco = maxContenedoresBarco * capacidadContenedor
-  const containerCount = useMemo(
-    () => (weightInTons > 0 ? Math.ceil(weightInTons / capacidadContenedor) : 0),
-    [weightInTons, capacidadContenedor],
-  )
-  const excedeBarco = containerCount > maxContenedoresBarco
+  const volumeInM3 = useMemo(() => {
+    const value = Number(form.volumen_m3)
+    if (!Number.isFinite(value) || value <= 0) return 0
+    return value
+  }, [form.volumen_m3])
+
+  const cant20 = useMemo(() => {
+    if (weightInTons <= 0) return 0
+    return Math.max(
+      1,
+      Math.ceil(weightInTons / 23),
+      volumeInM3 > 0 ? Math.ceil(volumeInM3 / 28) : 0,
+    )
+  }, [weightInTons, volumeInM3])
+
+  const cant40 = useMemo(() => {
+    if (weightInTons <= 0) return 0
+    return Math.max(
+      1,
+      Math.ceil(weightInTons / 25),
+      volumeInM3 > 0 ? Math.ceil(volumeInM3 / 58) : 0,
+    )
+  }, [weightInTons, volumeInM3])
+
+  const maxToneladasBarco = form.tipo_contenedor === "40'" ? 300000 : 552000
+
+  const conflictoLargoManual20 = form.tipo_contenedor === "20'" && form.piezas_largas
+
+  const excedeBarco = useMemo(() => {
+    if (weightInTons <= 0) return false
+    if (form.tipo_contenedor === "20'") return cant20 > 24000
+    if (form.tipo_contenedor === "40'") return cant40 > 12000
+    if (form.piezas_largas) return cant40 > 12000
+    return cant20 > 24000 && cant40 > 12000
+  }, [weightInTons, form.tipo_contenedor, form.piezas_largas, cant20, cant40])
 
   const update = (key, value) => {
     setForm((current) => {
@@ -84,8 +113,12 @@ export default function QuotePanel() {
 
   const submit = async (event) => {
     event.preventDefault()
+    if (conflictoLargoManual20) {
+      setError("Las piezas de más de 5,8 m requieren contenedor de 40' o selección automática.")
+      return
+    }
     if (excedeBarco) {
-      setError(`La carga supera el máximo permitido por barco (${maxContenedoresBarco.toLocaleString('es-CL')} contenedores de ${form.tipo_contenedor} / ${maxToneladasBarco.toLocaleString('es-CL')} ton).`)
+      setError('La carga supera el máximo permitido por barco (24.000 cont. de 20’ o 12.000 cont. de 40’).')
       return
     }
     setLoading(true)
@@ -99,6 +132,8 @@ export default function QuotePanel() {
         puerto_destino: form.puerto_destino,
         tipo_contenedor: form.tipo_contenedor,
         peso_toneladas: weightInTons,
+        volumen_m3: form.volumen_m3 === '' ? null : Number(form.volumen_m3),
+        piezas_largas: Boolean(form.piezas_largas),
         contingencia_dias: Number(form.contingencia_dias || 0),
         tipo_cambio_clp_usd: form.tipo_cambio_clp_usd ? Number(form.tipo_cambio_clp_usd) : null,
         flete_local_usd: form.flete_local_usd === '' ? null : Number(form.flete_local_usd),
@@ -121,11 +156,11 @@ export default function QuotePanel() {
     if (!result) return
 
     const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({
-      '&': '&amp;',
-      '<': '&lt;',
-      '>': '&gt;',
-      '"': '&quot;',
-      "'": '&#39;',
+      '&': '&',
+      '<': '<',
+      '>': '>',
+      '"': '"',
+      "'": ''',
     })[character])
     const fecha = new Date().toLocaleString('es-CL')
     const referencia = result.referencia || `#${result.cotizacion_id}`
@@ -211,6 +246,8 @@ export default function QuotePanel() {
           <div><strong>Ruta:</strong> ${escapeHtml(result.puerto_origen)} → ${escapeHtml(result.puerto_destino)}</div>
           <div><strong>Equipamiento:</strong> ${escapeHtml(result.cantidad_contenedores)} × contenedor ${escapeHtml(result.tipo_contenedor)} (máx. ${capacidadPorContenedor} ton c/u)</div>
           <div><strong>Peso de carga:</strong> ${formatNumber(peso)} ton (${formatNumber(pesoKg, 0)} kg)</div>
+          <div><strong>Volumen informado:</strong> ${result.volumen_m3 ? `${formatNumber(result.volumen_m3)} m³` : 'No informado'}</div>
+          <div><strong>Piezas > 5,8 m:</strong> ${result.piezas_largas ? 'Sí (requiere 40’)' : 'No'}</div>
           <div><strong>Contingencia:</strong> ${escapeHtml(result.contingencia_dias)} día(s)</div>
           <div><strong>Flete local (opcional):</strong> ${fleteLocal > 0 ? money(fleteLocal) : 'No informado'}</div>
           <div><strong>Gastos en puerto (opcional):</strong> ${gastosPuerto > 0 ? money(gastosPuerto) : 'No informado'}</div>
@@ -219,8 +256,9 @@ export default function QuotePanel() {
         </div>
         <div class="section-title">2. Trazabilidad del cubicaje y fórmulas</div>
         <div class="formula-box">
-          <div><strong>Contenedores requeridos:</strong> techo(${formatNumber(peso)} ton ÷ ${capacidadPorContenedor} ton/cont.) = ${escapeHtml(result.cantidad_contenedores)} contenedor(es).</div>
-          <div><strong>Capacidad total:</strong> ${formatNumber(capacidadTotal)} ton. <strong>Ocupación estimada:</strong> ${formatNumber(ocupacionPct, 1)}% (${formatNumber(peso)} ÷ ${formatNumber(capacidadTotal)} ton).</div>
+          ${result.motivo_contenedor ? `<div><strong>Selección automática:</strong> ${escapeHtml(result.motivo_contenedor)}</div>` : ''}
+          <div><strong>Contenedores requeridos:</strong> ${escapeHtml(result.cantidad_contenedores)} contenedor(es) de ${escapeHtml(result.tipo_contenedor)} (por peso: techo(${formatNumber(peso)} ton ÷ ${capacidadPorContenedor} ton/cont.)).</div>
+          <div><strong>Capacidad total de peso:</strong> ${formatNumber(capacidadTotal)} ton. <strong>Ocupación por peso:</strong> ${formatNumber(ocupacionPct, 1)}% (${formatNumber(peso)} ÷ ${formatNumber(capacidadTotal)} ton).</div>
           <div><strong>Total referencial USD:</strong> flete marítimo + flete local (${money(fleteLocal)}) + gastos en puerto (${money(gastosPuerto)}) + valor mercancía (${money(valorCarga)}).</div>
           ${tipoCambio ? `<div><strong>Conversión CLP:</strong> total referencial USD × ${money(tipoCambio, 'CLP')} por USD.</div>` : ''}
         </div>
@@ -252,7 +290,7 @@ export default function QuotePanel() {
           <div>
             <h3>Nueva cotización</h3>
             <p className="muted">
-              Capacidad por contenedor: 23 ton (20’) y 25 ton (40’). Tope máximo por buque: 24.000 cont. de 20’ o 12.000 cont. de 40’.
+              Capacidad por contenedor: 23 ton / 28 m³ (20’) y 25 ton / 58 m³ (40’). Tope máximo por buque: 24.000 cont. de 20’ o 12.000 cont. de 40’.
             </p>
           </div>
           <span className="status-pill">Versión #{catalog.version_id || '—'}</span>
@@ -303,9 +341,15 @@ export default function QuotePanel() {
           <label className="field">
             <span>Tipo de contenedor</span>
             <select value={form.tipo_contenedor} onChange={(e) => update('tipo_contenedor', e.target.value)}>
-              <option value="20'">20 pies (máx. 23 ton / 24.000 por buque)</option>
-              <option value="40'">40 pies (máx. 25 ton / 12.000 por buque)</option>
+              <option value="auto">Automático (Menor costo / cubicaje)</option>
+              <option value="20'">20 pies — Manual (máx. 23 ton / 28 m³)</option>
+              <option value="40'">40 pies — Manual (máx. 25 ton / 58 m³)</option>
             </select>
+            {conflictoLargoManual20 && (
+              <small style={{ color: '#b91c1c', fontWeight: 600 }}>
+                Piezas > 5,8 m requieren 40’ o modo Automático.
+              </small>
+            )}
           </label>
 
           <label className="field">
@@ -328,9 +372,36 @@ export default function QuotePanel() {
             </div>
             <small style={excedeBarco ? { color: '#b91c1c', fontWeight: 600 } : undefined}>
               {weightInTons > 0
-                ? `${weightInTons.toLocaleString('es-CL', { maximumFractionDigits: 3 })} ton · ${containerCount.toLocaleString('es-CL')} contenedor(es)${excedeBarco ? ` (Supera tope de ${maxContenedoresBarco.toLocaleString('es-CL')})` : ''}`
-                : `Máximo ${capacidadContenedor} ton por contenedor`}
+                ? form.tipo_contenedor === 'auto'
+                  ? form.piezas_largas
+                    ? `${weightInTons.toLocaleString('es-CL', { maximumFractionDigits: 3 })} ton · ${cant40.toLocaleString('es-CL')} × 40' (piezas > 5,8 m)${excedeBarco ? ' (Supera tope de 12.000)' : ''}`
+                    : `${weightInTons.toLocaleString('es-CL', { maximumFractionDigits: 3 })} ton · Evalúa ${cant20.toLocaleString('es-CL')} × 20' vs. ${cant40.toLocaleString('es-CL')} × 40'${excedeBarco ? ' (Supera tope del buque)' : ''}`
+                  : form.tipo_contenedor === "20'"
+                    ? `${weightInTons.toLocaleString('es-CL', { maximumFractionDigits: 3 })} ton · ${cant20.toLocaleString('es-CL')} contenedor(es)${excedeBarco ? ' (Supera tope de 24.000)' : ''}`
+                    : `${weightInTons.toLocaleString('es-CL', { maximumFractionDigits: 3 })} ton · ${cant40.toLocaleString('es-CL')} contenedor(es)${excedeBarco ? ' (Supera tope de 12.000)' : ''}`
+                : 'Automático elige el formato más económico según peso, volumen y tarifa'}
             </small>
+          </label>
+
+          <label className="field">
+            <span>Volumen total (m³, opcional)</span>
+            <input
+              type="number"
+              min="0.01"
+              max="700000"
+              step="0.01"
+              value={form.volumen_m3}
+              onChange={(e) => update('volumen_m3', e.target.value)}
+              placeholder="Opcional (ej. 35)"
+            />
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px', fontSize: '0.85rem', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={form.piezas_largas}
+                onChange={(e) => update('piezas_largas', e.target.checked)}
+              />
+              <span>Piezas de más de 5,8 m de largo (forzar 40’)</span>
+            </label>
           </label>
 
           <label className="field">
@@ -396,7 +467,11 @@ export default function QuotePanel() {
             <small>El sistema no inventa ni descarga automáticamente un tipo de cambio.</small>
           </label>
 
-          <button className="button button-primary quote-submit" type="submit" disabled={loading || !catalog.version_id || excedeBarco}>
+          <button
+            className="button button-primary quote-submit"
+            type="submit"
+            disabled={loading || !catalog.version_id || excedeBarco || conflictoLargoManual20}
+          >
             <Calculator size={18} /> {loading ? 'Calculando…' : `Calcular ${form.tipo_operacion.toLowerCase()}`}
           </button>
         </form>
@@ -414,6 +489,20 @@ export default function QuotePanel() {
               <FileDown size={18} /> Descargar informe
             </button>
           </div>
+
+          {result.motivo_contenedor && (
+            <div
+              className="alert"
+              style={{
+                background: '#eff6ff',
+                border: '1px solid #bfdbfe',
+                color: '#1e3a8a',
+                marginBottom: '16px',
+              }}
+            >
+              {result.motivo_contenedor}
+            </div>
+          )}
 
           <div className="alternatives-grid">
             {result.alternativas.map((item) => (
