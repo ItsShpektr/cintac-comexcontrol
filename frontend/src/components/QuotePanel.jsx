@@ -1,4 +1,3 @@
-import { useEffect, useMemo, useState } from 'react'
 import { Calculator, Container, FileDown, Route, Ship } from 'lucide-react'
 import { apiFetch } from '../lib/api'
 
@@ -8,6 +7,10 @@ function money(value, currency = 'USD') {
     currency,
     maximumFractionDigits: currency === 'CLP' ? 0 : 2,
   }).format(value)
+}
+
+function formatPortCountry(port, country) {
+  return country ? `${port} (${country})` : port
 }
 
 export default function QuotePanel() {
@@ -164,6 +167,8 @@ export default function QuotePanel() {
     })[character])
     const fecha = new Date().toLocaleString('es-CL')
     const referencia = result.referencia || `#${result.cotizacion_id}`
+    const origenConPais = formatPortCountry(result.puerto_origen, result.pais_origen)
+    const destinoConPais = formatPortCountry(result.puerto_destino, result.pais_destino)
     const peso = Number(result.peso_toneladas ?? weightInTons)
     const pesoKg = peso * 1000
     const capacidadPorContenedor = result.tipo_contenedor === "20'" ? 23 : 25
@@ -243,7 +248,9 @@ export default function QuotePanel() {
         <div class="section-title">1. Parámetros de la operación</div>
         <div class="summary">
           <div><strong>Operación:</strong> ${escapeHtml(result.tipo_operacion)}</div>
-          <div><strong>Ruta:</strong> ${escapeHtml(result.puerto_origen)} → ${escapeHtml(result.puerto_destino)}</div>
+          <div><strong>Ruta:</strong> ${escapeHtml(origenConPais)} → ${escapeHtml(destinoConPais)}</div>
+          <div><strong>Origen:</strong> ${escapeHtml(origenConPais)}</div>
+          <div><strong>Destino:</strong> ${escapeHtml(destinoConPais)}</div>
           <div><strong>Equipamiento:</strong> ${escapeHtml(result.cantidad_contenedores)} × contenedor ${escapeHtml(result.tipo_contenedor)} (máx. ${capacidadPorContenedor} ton c/u)</div>
           <div><strong>Peso de carga:</strong> ${formatNumber(peso)} ton (${formatNumber(pesoKg, 0)} kg)</div>
           <div><strong>Volumen informado:</strong> ${result.volumen_m3 ? `${formatNumber(result.volumen_m3)} m³` : 'No informado'}</div>
@@ -482,7 +489,12 @@ export default function QuotePanel() {
           <div className="result-summary" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
             <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
               <span className="status-pill">{result.referencia} · {result.tipo_operacion}</span>
-              <div><Route size={20} /><span>{result.puerto_origen} → {result.puerto_destino}</span></div>
+              <div>
+                <Route size={20} />
+                <span>
+                  {formatPortCountry(result.puerto_origen, result.pais_origen)} → {formatPortCountry(result.puerto_destino, result.pais_destino)}
+                </span>
+              </div>
               <div><Container size={20} /><span>{result.cantidad_contenedores} contenedor(es) de {result.tipo_contenedor}</span></div>
             </div>
             <button type="button" className="button" onClick={downloadReport}>
