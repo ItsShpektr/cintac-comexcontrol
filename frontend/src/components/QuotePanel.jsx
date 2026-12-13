@@ -156,11 +156,11 @@ export default function QuotePanel() {
     if (!result) return
 
     const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({
-      '&': '&',
-      '<': '<',
-      '>': '>',
-      '"': '"',
-      "'": ''',
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '\x26#39;',
     })[character])
     const fecha = new Date().toLocaleString('es-CL')
     const referencia = result.referencia || `#${result.cotizacion_id}`
