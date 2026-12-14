@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useState } from 'react'
 import { Calculator, Container, FileDown, Route, Ship } from 'lucide-react'
 import { apiFetch } from '../lib/api'
 
@@ -6,11 +7,11 @@ function money(value, currency = 'USD') {
     style: 'currency',
     currency,
     maximumFractionDigits: currency === 'CLP' ? 0 : 2,
-  }).format(value)
+  }).format(Number(value || 0))
 }
 
 function formatPortCountry(port, country) {
-  return country ? `${port} (${country})` : port
+  return country ? `${port} (${country})` : (port || '')
 }
 
 export default function QuotePanel() {
@@ -36,15 +37,23 @@ export default function QuotePanel() {
 
   useEffect(() => {
     apiFetch('/api/routes')
-      .then((data) => setCatalog(data))
-      .catch((err) => setError(err.message))
+      .then((data) => {
+        setCatalog({
+          version_id: data?.version_id ?? null,
+          origenes: Array.isArray(data?.origenes) ? data.origenes : [],
+          destinos: Array.isArray(data?.destinos) ? data.destinos : [],
+          rutas: Array.isArray(data?.rutas) ? data.rutas : [],
+        })
+      })
+      .catch((err) => setError(err?.message || 'No se pudieron cargar las rutas activas'))
   }, [])
 
   const routesForOperation = useMemo(() => {
-    return catalog.rutas.filter(
+    const rutas = Array.isArray(catalog?.rutas) ? catalog.rutas : []
+    return rutas.filter(
       (route) => (route.tipo_operacion || 'Importación') === form.tipo_operacion,
     )
-  }, [catalog.rutas, form.tipo_operacion])
+  }, [catalog, form.tipo_operacion])
 
   const originsForOperation = useMemo(
     () => [...new Set(routesForOperation.map((route) => route.origen))].sort(),
@@ -91,7 +100,6 @@ export default function QuotePanel() {
   }, [weightInTons, volumeInM3])
 
   const maxToneladasBarco = form.tipo_contenedor === "40'" ? 300000 : 552000
-
   const conflictoLargoManual20 = form.tipo_contenedor === "20'" && form.piezas_largas
 
   const excedeBarco = useMemo(() => {
@@ -149,7 +157,7 @@ export default function QuotePanel() {
         body: JSON.stringify(payload),
       }))
     } catch (err) {
-      setError(err.message)
+      setError(err?.message || 'Error al calcular la cotización')
     } finally {
       setLoading(false)
     }
@@ -159,12 +167,13 @@ export default function QuotePanel() {
     if (!result) return
 
     const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({
-      '&': '&amp;',
-      '<': '&lt;',
-      '>': '&gt;',
-      '"': '&quot;',
+      '&': '&',
+      '<': '<',
+      '>': '>',
+      '"': '"',
       "'": '\x26#39;',
     })[character])
+
     const fecha = new Date().toLocaleString('es-CL')
     const referencia = result.referencia || `#${result.cotizacion_id}`
     const origenConPais = formatPortCountry(result.puerto_origen, result.pais_origen)
@@ -181,7 +190,9 @@ export default function QuotePanel() {
       ? money(min, currency)
       : `${money(min, currency)} – ${money(max, currency)}`
     const formatDays = (min, max) => min === max ? `${min} días` : `${min}–${max} días`
-    const filasAlternativas = result.alternativas
+
+    const alternativas = Array.isArray(result.alternativas) ? result.alternativas : []
+    const filasAlternativas = alternativas
       .map((item) => {
         const baseMin = item.transito_base_min_dias ?? Math.max(0, item.transito_min_dias - result.contingencia_dias)
         const baseMax = item.transito_base_max_dias ?? Math.max(0, item.transito_max_dias - result.contingencia_dias)
@@ -300,7 +311,7 @@ export default function QuotePanel() {
               Capacidad por contenedor: 23 ton / 28 m³ (20’) y 25 ton / 58 m³ (40’). Tope máximo por buque: 24.000 cont. de 20’ o 12.000 cont. de 40’.
             </p>
           </div>
-          <span className="status-pill">Versión #{catalog.version_id || '—'}</span>
+          <span className="status-pill">Versión #{catalog?.version_id || '—'}</span>
         </div>
 
         <div style={{ display: 'flex', gap: '10px', marginBottom: '18px' }}>
@@ -317,7 +328,7 @@ export default function QuotePanel() {
         </div>
 
         {error && <div className="alert alert-error">{error}</div>}
-        {catalog.version_id && originsForOperation.length === 0 && (
+        {catalog?.version_id && originsForOperation.length === 0 && (
           <div className="alert alert-error">
             No hay rutas de {form.tipo_operacion} cargadas en el tarifario activo.
           </div>
@@ -390,7 +401,7 @@ export default function QuotePanel() {
             </small>
           </label>
 
-          <label className="field">
+          <div className="field">
             <span>Volumen total (m³, opcional)</span>
             <input
               type="number"
@@ -409,7 +420,7 @@ export default function QuotePanel() {
               />
               <span>Piezas de más de 5,8 m de largo (forzar 40’)</span>
             </label>
-          </label>
+          </div>
 
           <label className="field">
             <span>Flete local (USD, opcional)</span>
@@ -477,7 +488,7 @@ export default function QuotePanel() {
           <button
             className="button button-primary quote-submit"
             type="submit"
-            disabled={loading || !catalog.version_id || excedeBarco || conflictoLargoManual20}
+            disabled={loading || !catalog?.version_id || excedeBarco || conflictoLargoManual20}
           >
             <Calculator size={18} /> {loading ? 'Calculando…' : `Calcular ${form.tipo_operacion.toLowerCase()}`}
           </button>
@@ -517,7 +528,7 @@ export default function QuotePanel() {
           )}
 
           <div className="alternatives-grid">
-            {result.alternativas.map((item) => (
+            {(Array.isArray(result.alternativas) ? result.alternativas : []).map((item) => (
               <article className="alternative-card" key={item.tarifa_id}>
                 <div className="alternative-top">
                   <span className="route-type">{item.tipo_ruta}</span>
